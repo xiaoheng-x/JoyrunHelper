@@ -44,10 +44,10 @@ def test_multi_account_support():
         print(f"OK: Found {len(accounts)} account(s)")
         for idx, account in enumerate(accounts):
             name = account.get("name", f"Account_{idx}")
-            student_id = account.get("StudentID", "N/A")
+            phone = account.get("Phone", "N/A")
             record_type = account.get("record_type", "N/A")
             distance = account.get("distance", "N/A")
-            print(f"  [{idx}] {name}: {student_id} (record_type={record_type}, distance={distance}km)")
+            print(f"  [{idx}] {name}: {phone} (record_type={record_type}, distance={distance}km)")
         
         return len(accounts) > 0
     except Exception as e:

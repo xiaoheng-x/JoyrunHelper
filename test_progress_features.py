@@ -89,8 +89,8 @@ def test_multiple_accounts():
         # Display account info
         for idx, account in enumerate(accounts):
             name = account.get("name", f"Account_{idx}")
-            student_id = account.get("StudentID", "N/A")
-            console.print(f"  [{idx}] {name}: {student_id}")
+            phone = account.get("Phone", "N/A")
+            console.print(f"  [{idx}] {name}: {phone}")
         
         console.print(f"\n[bold green]✓ Multiple accounts test passed[/bold green]\n")
         return True

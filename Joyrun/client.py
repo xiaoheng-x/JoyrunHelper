@@ -120,7 +120,7 @@ class JoyrunClient(object):
             BaseUrl               str               API 基础链接
             Cache_LoginInfo       str               登录状态缓存 json 文件名
         instance:
-            userName              str               登录用户名
+            phone                 str               登录手机号
             password              str               登录密码
             session               request.Session   requests 会话类实例
             auth                  JoyrunAuth        Jourun 请求鉴权类实例
@@ -158,17 +158,30 @@ class JoyrunClient(object):
         account = accounts[account_index]
         self.account_name = account.get("name", f"Account_{account_index}")
         
-        self.userName = "{studentId}{suffix}".format(
-            studentId=account.get("StudentID"), 
-            suffix=account.get("suffix", "@lzu.edu.cn")
-        )
-        self.password = account.get("Password", "123456")
-        self.phone = account.get("Phone", "")
+        # 仅使用手机号 + 密码登录
+        self.phone = str(account.get("Phone", "") or "").strip()
+        if not self.phone:
+            raise ValueError(f"账号 {self.account_name} 未配置手机号，请在 config.json 的 Phone 字段填写")
+        self.userName = self.phone
+        self.password = str(account.get("Password", "123456"))
         
+        # 每个账号使用独立缓存文件，避免多账号互相覆盖登录状态
+        self.Cache_LoginInfo = "Joyrun_LoginInfo_%s.json" % self.phone
+
         try:
             cache = json_load(self.Cache_LoginInfo)
         except (FileNotFoundError, JSONDecodeError):
             cache = {}
+
+        # 兼容旧版单文件缓存：若旧缓存属于当前账号，则迁移到新文件
+        if not cache:
+            try:
+                legacy = json_load("Joyrun_LoginInfo.json")
+                if legacy.get("userName") == self.userName:
+                    cache = legacy
+                    json_dump(self.Cache_LoginInfo, cache)
+            except (FileNotFoundError, JSONDecodeError):
+                pass
 
         if cache.get("userName") == self.userName:
             self.uid = cache.get("uid", 0)
@@ -315,109 +328,114 @@ class JoyrunClient(object):
         respJson = self.get("/dataMessages", params, auth=self.auth.reload(params))
 
     def login(self):
-        """登录 API"""
+        """登录 API（优先手机号 + 密码，新设备时转短信验证码登录）"""
         params = {
             "username": self.userName,
             "pwd": MD5(self.password).upper(),
         }
 
-        probe = self.__request_allow_nonzero("GET", "//user/login/normal", params=params, auth=self.auth.reload(params))
-        ret = str(probe.get("ret", ""))
+        respJson = self.__request_allow_nonzero("GET", "//user/login/normal", params=params, auth=self.auth.reload(params))
+        ret = str(respJson.get("ret", ""))
 
         if ret == "0":
-            respJson = probe
-            self.sid = respJson["data"]["sid"]
-            self.uid = int(respJson["data"]["user"]["uid"])
-            json_dump(self.Cache_LoginInfo, {"userName": self.userName, "sid": self.sid, "uid": self.uid})  # 缓存新的登录信息
-            self.__update_loginInfo()
+            self.__apply_login(respJson)
             return
 
-        if ret == "41998":
-            self.logger.warning("检测到新设备登录，需要手机号+验证码")
+        if ret == "41998":  # 新设备限制，只能用手机号 + 短信验证码
+            msg = respJson.get("msg") or "检测到新设备登录，需要手机号+验证码"
+            self.logger.warning(msg)
             self.login_by_phonecode()
             return
 
-        self.logger.error("response.json = %s" % pretty_json(probe))
-        raise JoyrunRetStateError("response.json error")
+        self.logger.error("response.json = %s" % pretty_json(respJson))
+        raise JoyrunRetStateError("手机号或密码错误，登录失败")
+
+    def __apply_login(self, respJson):
+        """解析登录响应，保存并应用 uid/sid"""
+        data = respJson.get("data") or {}
+        user_block = data.get("user") or {}
+        self.sid = data.get("sid") or data.get("sessionId") or ""
+        self.uid = int(user_block.get("uid") or data.get("uid") or 0)
+        if not self.sid or not self.uid:
+            self.logger.error("response.json = %s" % pretty_json(respJson))
+            raise JoyrunRetStateError("登录响应缺少 sid/uid")
+        json_dump(self.Cache_LoginInfo, {"userName": self.userName, "sid": self.sid, "uid": self.uid})  # 缓存新的登录信息
+        self.__update_loginInfo()
+
+    def __send_sms_code(self, phone):
+        """调用悦跑圈 H5 接口发送短信验证码"""
+        headers = {
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            "Origin": "https://wap.thejoyrun.com",
+            "Referer": "https://wap.thejoyrun.com/outLogin/phoneLogin",
+            "X-Requested-With": "XMLHttpRequest",
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/141.0.0.0 Safari/537.36"
+            ),
+        }
+        body = {"phone": phone, "areacode": "+86", "lang": "zh"}
+        try:
+            r = requests.post(
+                "https://wap.thejoyrun.com/outLogin/sendSms",
+                data=body,
+                headers=headers,
+                timeout=10,
+            )
+        except Exception as err:
+            self.logger.error("发送验证码失败: %s" % err)
+            return False
+
+        text = r.text
+        self.logger.info("sendSms HTTP %s, response=%s" % (r.status_code, text[:200]))
+        if not r.ok:
+            return False
+        try:
+            resp_json = r.json()
+        except ValueError:
+            return True  # 非 JSON 响应，交给用户手动收码
+        ret = str(resp_json.get("ret", "0"))
+        if ret not in ("0", "") and str(resp_json.get("code", "")) not in ("1", "0"):
+            self.logger.error("发送验证码失败: %s" % (resp_json.get("msg") or text[:200]))
+            return False
+        return True
 
     def login_by_phonecode(self, code: str = ""):
-        """验证码登录"""
-        phone = (self.phone or "").strip()
+        """手机号 + 短信验证码登录（新设备限制时使用）
+
+        验证码也可通过环境变量 JOYRUN_SMS_CODE 提供，便于非交互运行。
+        """
+        phone = str(self.phone or "").strip()
         if not phone:
-            phone = input("请输入用于登录的手机号: ").strip()
-            if not phone:
-                raise JoyrunRetStateError("未提供手机号，无法进行验证码登录")
-            self.phone = phone
+            raise JoyrunRetStateError("未配置手机号，无法进行验证码登录")
 
-        areacode_plus = "+86"
-
-        def _try_send_sms():
-            """直接调用悦跑圈 H5 端 sendSms 接口"""
-            try:
-                wap_headers = {
-                    "Accept": "application/json, text/javascript, */*; q=0.01",
-                    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-                    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-                    "Origin": "https://wap.thejoyrun.com",
-                    "Referer": "https://wap.thejoyrun.com/outLogin/phoneLogin",
-                    "X-Requested-With": "XMLHttpRequest",
-                    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) " "AppleWebKit/537.36 (KHTML, like Gecko) " "Chrome/141.0.0.0 Safari/537.36"),
-                }
-                body = {
-                    "phone": phone,
-                    "areacode": areacode_plus,
-                    "lang": "zh",
-                }
-                r = requests.post(
-                    "https://wap.thejoyrun.com/outLogin/sendSms",
-                    data=body,
-                    headers=wap_headers,
-                    timeout=10,
-                )
-                raw_text = r.text
-                if "\\u" in raw_text:
-                    raw_text = raw_text.encode("utf-8").decode("unicode_escape")
-
-                if not r.ok:
-                    self.logger.error(f"WAP sendSms HTTP {r.status_code}, text={raw_text[:200]}")
-                    return False
-
-                self.logger.info(f"WAP sendSms HTTP {r.status_code}, text={raw_text[:200]}")
-                return True
-            except Exception as _e:
-                self.logger.error(f"WAP sendSms 异常: {_e}")
-                return False
-
-        # 发送验证码
-        if _try_send_sms():
-            print(f"验证码已发送至 {phone}，请注意查收。")
-        else:
-            print("发送验证码失败，可能接口被限制，可手动在 App 登录一次。")
-
+        code = (code or os.environ.get("JOYRUN_SMS_CODE", "")).strip()
         if not code:
-            code = input("请输入短信验证码: ").strip()
+            if self.__send_sms_code(phone):
+                console.print(f"[cyan]验证码已发送至 {phone}，请注意查收。[/cyan]")
+            else:
+                console.print("[yellow]验证码发送失败，请稍后在 App 触发验证码，再手动输入。[/yellow]")
+            try:
+                code = input("请输入短信验证码: ").strip()
+            except EOFError:
+                code = ""
             if not code:
-                raise JoyrunRetStateError("未输入验证码，无法进行验证码登录")
+                raise JoyrunRetStateError("未输入验证码，无法登录；非交互环境请设置环境变量 JOYRUN_SMS_CODE")
 
         params = {
             "phoneNumber": phone,
             "identifyingCode": code,
         }
-
         respJson = self.__request_allow_nonzero("GET", "/user/login/phonecode", params=params, auth=self.auth.reload(params))
-        if str(respJson.get("ret", "")) != "0":
+        ret = str(respJson.get("ret", ""))
+        code_field = str(respJson.get("code", ""))
+        if ret != "0" and code_field != "1":
             self.logger.error("response.json = %s" % pretty_json(respJson))
-            raise JoyrunRetStateError("验证码登录失败")
-
-        data = respJson.get("data") or {}
-        self.sid = data.get("sid") or data.get("sessionId") or ""
-        user_block = data.get("user") or {}
-        self.uid = int(user_block.get("uid") or data.get("uid") or 0)
-
-        print(f"your uid: {self.uid}, your sid: {self.sid}")
-
-        json_dump(self.Cache_LoginInfo, {"userName": self.userName, "sid": self.sid, "uid": self.uid})
-        self.__update_loginInfo()
+            raise JoyrunRetStateError("验证码登录失败: %s" % (respJson.get("msg") or ret or code_field))
+        self.__apply_login(respJson)
 
     def logout(self):
         """登出 API

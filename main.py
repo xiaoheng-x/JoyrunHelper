@@ -127,13 +127,13 @@ else:
                 table = Table(title="[bold cyan]请选择要执行的账号[/bold cyan]")
                 table.add_column("序号", style="cyan")
                 table.add_column("账号名", style="magenta")
-                table.add_column("学号", style="green")
+                table.add_column("手机号", style="green")
                 
                 for idx, account in enumerate(accounts):
                     table.add_row(
                         str(idx),
                         account.get("name", f"Account_{idx}"),
-                        account.get("StudentID", "N/A")
+                        account.get("Phone", "N/A")
                     )
                 
                 console.print(table)
